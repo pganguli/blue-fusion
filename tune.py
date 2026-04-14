@@ -18,7 +18,10 @@ from dtypes import Control, Covariance, State
 
 
 def collect_data(num_steps: int = 500) -> pd.DataFrame:
-    """Drive manually in the highway-v0 environment and log sensor readings.
+    """Drive autonomously in the racetrack-v0 environment and log sensor readings.
+
+    A proportional lane-following controller maintains ~8 m/s and tracks the
+    lane centre, producing rich heading and position variation for calibration.
 
     Two simulated noisy sensors are recorded at each step:
         - Sensor 1: GPS-like  (high position noise, low velocity noise)
@@ -31,14 +34,28 @@ def collect_data(num_steps: int = 500) -> pd.DataFrame:
         DataFrame with columns: x, y, v, psi (ground truth),
         a, delta (controls), x1/y1/v1/psi1 (sensor 1), x2/y2/v2/psi2 (sensor 2).
     """
-    print("ACTION: Use ARROW KEYS to drive. Collect data for calibration.")
-    config = {"manual_control": True, "action": {"type": "ContinuousAction"}}
-    env = gym.make("highway-v0", render_mode="human", config=config)
+    config = {
+        "action": {"type": "ContinuousAction", "longitudinal": True, "lateral": True},
+        "duration": num_steps,
+    }
+    env = gym.make("racetrack-v0", render_mode="human", config=config)
     env.reset()
+
+    target_speed = 8.0  # m/s
 
     data_log = []
     for _ in range(num_steps):
-        action = np.array([0.0, 0.0])  # overridden by keyboard in manual_control mode
+        ego = env.unwrapped.vehicle  # type: ignore
+        lane = ego.lane
+        long, lat = lane.local_coordinates(ego.position)
+        psi_error = lane.heading_at(long) - ego.heading
+        # Wrap heading error to [-pi, pi]
+        psi_error = (psi_error + np.pi) % (2 * np.pi) - np.pi
+
+        steering = float(np.clip(2.0 * psi_error - 0.3 * lat, -1.0, 1.0))
+        accel = float(np.clip(target_speed - ego.speed, -1.0, 1.0))
+        action = np.array([accel, steering])
+
         _, _, done, truncated, _ = env.step(action)
 
         ego = env.unwrapped.vehicle  # type: ignore
