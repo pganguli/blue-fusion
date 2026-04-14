@@ -10,6 +10,7 @@ Provides:
 
 import gymnasium as gym
 import highway_env  # noqa: F401  (registers highway-env environments)
+import custom_racetrack  # noqa: F401  (registers oval-racetrack-v0)
 import numpy as np
 import pandas as pd
 
@@ -18,7 +19,7 @@ from dtypes import Control, Covariance, State
 
 
 def collect_data(num_steps: int = 500) -> pd.DataFrame:
-    """Drive autonomously in the racetrack-v0 environment and log sensor readings.
+    """Drive autonomously in the oval-racetrack-v0 environment and log sensor readings.
 
     A proportional lane-following controller maintains ~8 m/s and tracks the
     lane centre, producing rich heading and position variation for calibration.
@@ -38,7 +39,7 @@ def collect_data(num_steps: int = 500) -> pd.DataFrame:
         "action": {"type": "ContinuousAction", "longitudinal": True, "lateral": True},
         "duration": num_steps,
     }
-    env = gym.make("racetrack-v0", render_mode="human", config=config)
+    env = gym.make("oval-racetrack-v0", render_mode="human", config=config)
     env.reset()
 
     target_speed = 8.0  # m/s
