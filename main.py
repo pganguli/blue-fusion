@@ -4,75 +4,99 @@ main.py
 Entry point for the cloud scheduling / sensor fusion pipeline.
 
 Workflow:
-    1. Collect driving data via the highway-v0 simulator.
-    2. Calibrate noise covariance matrices from the collected data.
-    3. Propagate a delayed sensor-2 estimate forward and fuse it with sensor 1.
+    1. Collect a calibration trajectory with a ground-truth autopilot.
+    2. Calibrate noise covariance matrices from that trajectory.
+    3. Run three closed-loop episodes where the autopilot steers using only
+       sensor 1 (edge), only sensor 2 (cloud, delayed), or the BLUE-fused
+       estimate, and compare driving performance.
 """
 
 import numpy as np
+import matplotlib.pyplot as plt
 
 from tune import calibrate_matrices, collect_data
-from blue import fuse_estimates
-from lti_model import bicycle_model_step, get_jacobian
-from dtypes import Control, Covariance, State
+from evaluate import run_closed_loop
 
 LENGTH = 5  # metres
 L_WHEELBASE = LENGTH / 2
-DT = 0.01  # seconds
-DN = 10  # sensor-2 delay in time steps
+DT = 0.1   # seconds  (1 / policy_frequency = 1 / 10)
+DN = 10    # sensor-2 delay in timesteps  (DN × DT = 1.0 s)
+
+SPEED_MEAN   = 8.0   # m/s — sine-wave setpoint parameters (must match evaluate.py)
+SPEED_AMP    = 3.0
+SPEED_PERIOD = 20.0
+
+MODES = {
+    "gt":    "Ground truth",
+    "s1":    "Sensor 1 (edge, noisy)",
+    "s2":    "Sensor 2 (cloud, delayed)",
+    "fused": "Fused",
+}
 
 if __name__ == "__main__":
-    # Step 1: Drive and collect sensor data
-    df_sim = collect_data(num_steps=500)
-
-    # Step 2: Calibrate noise matrices from the collected trajectory
-    P1, P2, P12, Q = calibrate_matrices(df_sim, L_WHEELBASE, DT)
+    # ── Step 1: Calibration run (ground-truth autopilot) ─────────────────────
+    print("Collecting calibration data...")
+    df_cal = collect_data(num_steps=1000, dt=DT)
+    P1, P2, P12, Q = calibrate_matrices(df_cal, L_WHEELBASE, DT)
 
     print("\n--- Calibration Results ---")
-    print(f"Q (Process Noise) Trace : {np.trace(Q.mat):.6f}")
-    print(f"P1 (Sensor 1)     Trace : {np.trace(P1.mat):.6f}")
+    print(f"Q  (process noise) trace : {np.trace(Q.mat):.6f}")
+    print(f"P1 (sensor 1)      trace : {np.trace(P1.mat):.6f}")
+    print(f"P2 (sensor 2)      trace : {np.trace(P2.mat):.6f}")
 
-    # Step 3: Run a single fusion cycle as a smoke test
-    # Fresh noisy sensor draws from ground truth (independent of calibration data)
-    rng = np.random.default_rng()
+    # ── Step 2: Closed-loop evaluation ───────────────────────────────────────
+    results = {}
+    for mode, label in MODES.items():
+        print(f"\nRunning closed-loop episode: {label} ...")
+        results[mode] = run_closed_loop(
+            P1, P2, P12, Q,
+            wheelbase=L_WHEELBASE,
+            dt=DT,
+            dn=DN,
+            mode=mode,
+            num_steps=500,
+            speed_mean=SPEED_MEAN,
+            speed_amp=SPEED_AMP,
+            speed_period=SPEED_PERIOD,
+        )
+        print(f"  completed {results[mode]['steps_completed']} steps")
 
-    gt_k = df_sim[["x", "y", "v", "psi"]].iloc[-1]
-    sample_x1 = State(
-        x=gt_k["x"] + rng.normal(0, 0.5),
-        y=gt_k["y"] + rng.normal(0, 0.5),
-        v=gt_k["v"] + rng.normal(0, 0.1),
-        psi=gt_k["psi"] + rng.normal(0, 0.02),
-    )
+    # ── Step 3: Plot ──────────────────────────────────────────────────────────
+    fig, axes = plt.subplots(2, 1, figsize=(12, 7), sharex=True)
 
-    gt_delayed = df_sim[["x", "y", "v", "psi"]].iloc[-(DN + 1)]
-    sample_x2_delayed = State(
-        x=gt_delayed["x"] + rng.normal(0, 0.1),
-        y=gt_delayed["y"] + rng.normal(0, 0.1),
-        v=gt_delayed["v"] + rng.normal(0, 0.3),
-        psi=gt_delayed["psi"] + rng.normal(0, 0.1),
-    )
+    STYLE = {
+        "gt":    dict(color="gray",  linestyle="dotted", linewidth=1.5),
+        "s1":    dict(color="green", linestyle="solid",  linewidth=1.0, alpha=0.8),
+        "s2":    dict(color="blue",  linestyle="solid",  linewidth=1.0, alpha=0.8),
+        "fused": dict(color="red",   linestyle="solid",  linewidth=1.5),
+    }
 
-    # Controls applied between k-DN and k
-    u_history = [
-        Control(a=df_sim["a"].iloc[i], delta=df_sim["delta"].iloc[i])
-        for i in range(-(DN + 1), -1)
-    ]
+    for mode, label in MODES.items():
+        r = results[mode]
+        t = np.arange(r["steps_completed"]) * DT
+        axes[0].plot(t, r["lat_errors"],   label=label, **STYLE[mode])
+        axes[1].plot(t, r["speed_errors"], label=label, **STYLE[mode])
 
-    # Propagate the delayed sensor-2 estimate forward to time k
-    x2_prop = sample_x2_delayed
-    P2_prop = P2
-    P12_prop = P12
+    axes[0].set_ylabel("Lateral error (m)")
+    axes[0].set_title("Closed-loop driving performance by estimation mode")
+    axes[0].legend()
+    axes[0].grid(True, alpha=0.3)
 
-    for u in u_history:
-        F = get_jacobian(x2_prop, u, L_WHEELBASE, DT)
-        x2_prop = bicycle_model_step(x2_prop, u, L_WHEELBASE, DT)
-        P2_prop = Covariance(F @ P2_prop.mat @ F.T + Q.mat)
-        P12_prop = Covariance(P12_prop.mat @ F.T)
+    axes[1].set_ylabel("Speed error (m/s)")
+    axes[1].set_xlabel("Time (s)")
+    axes[1].legend()
+    axes[1].grid(True, alpha=0.3)
 
-    # Fuse the two contemporaneous estimates
-    fused_state, _ = fuse_estimates(sample_x1, P1, x2_prop, P2_prop, P12_prop)
+    plt.tight_layout()
+    plt.show()
 
-    print("\n--- Fusion Test ---")
-    print(f"Sensor 1 velocity   : {sample_x2_delayed.v:.2f} m/s")
-    print(f"Fused velocity      : {fused_state.v:.2f} m/s")
-    print(f"Ground truth velocity: {df_sim['v'].iloc[-1]:.2f} m/s")
+    # ── Step 4: RMSE summary ──────────────────────────────────────────────────
+    def rmse(errors: list) -> float:
+        return float(np.sqrt(np.mean(np.array(errors) ** 2)))
+
+    print("\n--- Closed-loop Driving RMSE ---")
+    print(f"{'Mode':<30}  {'Lateral (m)':>12}  {'Speed (m/s)':>12}")
+    print("-" * 58)
+    for mode, label in MODES.items():
+        r = results[mode]
+        print(f"{label:<30}  {rmse(r['lat_errors']):>12.4f}  {rmse(r['speed_errors']):>12.4f}")
